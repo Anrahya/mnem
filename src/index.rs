@@ -88,6 +88,20 @@ impl TagIndex {
         found
     }
 
+    /// Every note in `id`'s correction chain: `id` itself, its newest
+    /// superseding note (if any), and every earlier note that chain corrects.
+    pub fn correction_chain(&self, id: u64) -> Vec<u64> {
+        let top = self.superseded_by(id).unwrap_or(id);
+        let mut chain = self.corrects(top);
+        if !chain.contains(&top) {
+            chain.push(top);
+        }
+        if !chain.contains(&id) {
+            chain.push(id);
+        }
+        chain
+    }
+
     /// Whether note `id` sets a reminder.
     pub fn has_reminder(&self, id: u64) -> bool {
         self.reminders.iter().any(|(note, _)| *note == id)
@@ -169,6 +183,32 @@ mod tests {
             index.shown(&note(2, "2026-10-03", "[updates #1] Lives in Delhi")),
             "#2 2026-10-03 [updates #1] Lives in Delhi",
             "unmarked notes are shown as memo shows them"
+        );
+        let mut chain_from_0 = index.correction_chain(0);
+        chain_from_0.sort_unstable();
+        assert_eq!(
+            chain_from_0,
+            vec![0, 1, 2],
+            "chain from oldest includes every note in the chain"
+        );
+        let mut chain_from_1 = index.correction_chain(1);
+        chain_from_1.sort_unstable();
+        assert_eq!(
+            chain_from_1,
+            vec![0, 1, 2],
+            "chain from middle includes older and newer notes"
+        );
+        let mut chain_from_2 = index.correction_chain(2);
+        chain_from_2.sort_unstable();
+        assert_eq!(
+            chain_from_2,
+            vec![0, 1, 2],
+            "chain from newest includes every earlier note"
+        );
+        assert_eq!(
+            index.correction_chain(3),
+            vec![3],
+            "standalone note chain is only itself"
         );
     }
 

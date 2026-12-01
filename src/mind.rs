@@ -609,7 +609,7 @@ fn check_nudge(
     if nudge_line(nudge).len() > LINE_MAX {
         return Err(format!("it is longer than {LINE_MAX} bytes"));
     }
-    cited(&nudge.why, facts)?;
+    let cited_ids = cited(&nudge.why, facts)?;
     if nudge.until.is_some_and(|until| until < now) {
         return Err("it is stale: its until time has passed".to_owned());
     }
@@ -619,6 +619,24 @@ fn check_nudge(
     };
     if fired::has_fired(ledger, &nudge.id, since) {
         return Err("it already fired".to_owned());
+    }
+    if nudge.notify
+        && let When::At(at) = nudge.when
+    {
+        for (note_id, reminder) in facts.index.reminders() {
+            if reminder.at != at {
+                continue;
+            }
+            let chain = facts.index.correction_chain(*note_id);
+            if !cited_ids.iter().any(|id| chain.contains(id)) {
+                continue;
+            }
+            for member in &chain {
+                if fired::has_fired(ledger, &format!("r{member}"), Some(at)) {
+                    return Err(format!("its reminder r{member} already fired"));
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -1017,6 +1035,64 @@ mod tests {
             ids,
             ["eggs", "pm", "job", "plants", "p2", "cook", "call"],
             "same words win, times must match, untimed nudges need the same words, an ambiguous cite matches nothing, a unique one does, and a carried-over id is not taken twice"
+        );
+    }
+
+    #[test]
+    fn timed_nudges_whose_cited_reminder_already_fired_are_dropped() {
+        let facts = facts(&[
+            ("2026-11-26", "Book ticket [at 2026-11-27T20:00]"),
+            ("2026-11-26", "[updates #0] Bring ID card too"),
+            ("2026-11-26", "Call airline [at 2026-11-27T20:00]"),
+        ]);
+        let due = at("2026-11-27T20:00");
+        let ledger = [
+            Fired {
+                id: "r0".to_owned(),
+                at: at("2026-11-27T20:01"),
+                due: Some(due),
+            },
+            Fired {
+                id: "r2".to_owned(),
+                at: at("2026-11-27T20:01"),
+                due: Some(due),
+            },
+        ];
+        let nudge = |id: &str, when: When, why: &str| Nudge {
+            id: id.to_owned(),
+            when,
+            until: None,
+            action: "Book ticket".to_owned(),
+            why: why.to_owned(),
+            notify: true,
+        };
+        let mind = Mind {
+            nudges: vec![
+                nudge("same-note", When::At(due), "Asked (#2)"),
+                nudge("via-update", When::At(due), "Updated (#1)"),
+                nudge(
+                    "earlier-prep",
+                    When::At(at("2026-11-27T18:00")),
+                    "Prepare ahead (#1)",
+                ),
+            ],
+            ..Mind::default()
+        };
+        let (kept, dropped) = mind::check(mind, &facts, &ledger, at("2026-11-28T04:00"));
+        let kept_ids: Vec<&str> = kept.nudges.iter().map(|item| item.id.as_str()).collect();
+        assert_eq!(
+            kept_ids,
+            ["earlier-prep"],
+            "a different minute for the same note is kept"
+        );
+        let reasons: Vec<&str> = dropped.iter().map(|item| item.why.as_str()).collect();
+        assert_eq!(
+            reasons,
+            [
+                "its reminder r2 already fired",
+                "its reminder r0 already fired",
+            ],
+            "same-minute Dream nudges citing a fired reminder or its correction are dropped"
         );
     }
 }

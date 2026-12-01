@@ -42,6 +42,7 @@ use crate::dream::Trigger;
 use crate::fired;
 use crate::heartbeat::Agenda;
 use crate::heartbeat::NudgeInput;
+use crate::heartbeat::SessionNudgeInput;
 use crate::index::TagIndex;
 use crate::mind;
 use crate::mind::Mind;
@@ -197,6 +198,20 @@ pub struct NudgeRun {
     pub message: String,
     /// Whether to show the agent's reply to the user. A quiet item is
     /// prepared without telling them, and its message says so.
+    pub notify: bool,
+}
+
+/// What [`Memory::next_session_run`] hands the harness for one handoff.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionNudgeRun {
+    /// The message to inject into the session turn or run quietly.
+    pub message: String,
+    /// The ids of the items included in `message`, capped at
+    /// [`crate::heartbeat::BRIEF_MAX`]. Pass each to
+    /// [`Memory::record_fired`] with `due: None` once the turn settles.
+    pub ids: Vec<String>,
+    /// Whether this handoff is for the user (`true`) or quiet background
+    /// preparation (`false`).
     pub notify: bool,
 }
 
@@ -592,6 +607,34 @@ impl Memory {
         }))
     }
 
+    /// What a handoff of live `next session` items matching `input.notify`
+    /// sends to the agent, or `None` when none match at `input.now` (no
+    /// matching items exist, or all have fired or gone stale).
+    ///
+    /// At most [`crate::heartbeat::BRIEF_MAX`] items are included per call.
+    /// Call [`Memory::record_fired`] with `(id, None, at)` for each returned
+    /// id once the turn settles, so items are not handed over twice; until
+    /// then another call returns the same items.
+    pub fn next_session_run(
+        &self,
+        input: &SessionNudgeInput<'_>,
+    ) -> Result<Option<SessionNudgeRun>, MemoryError> {
+        let agenda = Agenda::read(&self.notebook)?;
+        let (items, rest) = agenda.session_items(input.now, input.notify);
+        let Some(message) = agenda.session_run_message(&self.notebook, &items, rest, input)? else {
+            return Ok(None);
+        };
+        let mut ids = Vec::with_capacity(items.len());
+        for item in &items {
+            ids.push(item.id.clone());
+        }
+        Ok(Some(SessionNudgeRun {
+            message,
+            ids,
+            notify: input.notify,
+        }))
+    }
+
     /// Records that the item `id`, due at `due` if it is timed, was handed to
     /// the agent at `at`, so it does not fire again. Times count to the
     /// minute, so recording the same item and due time again, as a retry
@@ -609,14 +652,21 @@ impl Memory {
         let at = minute(at);
         let held = fired::hold(self.dir())?;
         let ledger = fired::read(self.dir())?;
-        if ledger
-            .iter()
-            .any(|entry| entry.id == id && entry.due == due)
-        {
+        let agenda = Agenda::read(&self.notebook)?;
+        let entries = agenda.expand_handed(&[(id.to_owned(), due)]);
+        let mut pending = Vec::new();
+        for (entry_id, entry_due) in entries {
+            if !ledger
+                .iter()
+                .any(|entry| entry.id == entry_id && entry.due == entry_due)
+            {
+                pending.push((entry_id, entry_due));
+            }
+        }
+        if pending.is_empty() {
             return Ok(());
         }
-        let agenda = Agenda::read(&self.notebook)?;
-        fired::record(&held, self.dir(), &[(id.to_owned(), due)], at, |entry| {
+        fired::record(&held, self.dir(), &pending, at, |entry| {
             agenda.still_needed(entry, at)
         })?;
         Ok(())
@@ -865,6 +915,7 @@ mod tests {
     use crate::dream::Outcome;
     use crate::dream::Trigger;
     use crate::heartbeat::NudgeInput;
+    use crate::heartbeat::SessionNudgeInput;
     use crate::mind::When;
     use crate::model::Answer;
     use crate::pass;
@@ -1699,6 +1750,15 @@ mod tests {
         memory
             .apply_dream(&job.id, reply(&text), now)
             .expect("applied");
+        let timed = memory.agenda(now).expect("agenda").timed;
+        assert_eq!(timed.len(), 1, "one timed quiet nudge on the agenda");
+        assert!(
+            timed
+                .first()
+                .is_some_and(|item| item.id == "eggs" && !item.notify),
+            "agenda exposes notify=false for the quiet nudge: {timed:?}"
+        );
+        let stamp_before = memory.agenda_stamp().expect("stamp");
         let quiet = memory
             .nudge_run(&run("eggs", "2026-10-31T08:00", "2026-10-31T08:00"))
             .expect("read")
@@ -1708,9 +1768,281 @@ mod tests {
             quiet
                 .message
                 .starts_with("A quiet item is due at 2026-10-31T08:00.")
+                && quiet.message.contains(crate::heartbeat::CAUTION)
+                && quiet
+                    .message
+                    .contains("1. Plan an omelette (prepare quietly; do not message the user)")
+                && quiet
+                    .message
+                    .contains("#4 2026-10-30 [by Arcee] Bought eggs and spinach")
+                && quiet
+                    .message
+                    .trim_end()
+                    .ends_with("note it with memory_note.")
                 && !quiet.message.contains("what the user says"),
-            "the agent is told its reply is not shown: {}",
+            "the agent gets caution, quiet label, cited note, note_tool and no user-reply prompt: {}",
             quiet.message
+        );
+        memory
+            .record_fired("eggs", Some(at("2026-10-31T08:00")), at("2026-10-31T08:01"))
+            .expect("recorded");
+        assert_ne!(
+            memory.agenda_stamp().expect("stamp"),
+            stamp_before,
+            "recording the quiet nudge advances the agenda stamp"
+        );
+        assert_eq!(
+            memory
+                .nudge_run(&run("eggs", "2026-10-31T08:00", "2026-10-31T08:02"))
+                .expect("read"),
+            None,
+            "once fired, the quiet nudge does not run again"
+        );
+        assert!(
+            memory
+                .agenda(at("2026-10-31T08:02"))
+                .expect("agenda")
+                .timed
+                .is_empty(),
+            "once fired, the quiet nudge leaves the agenda"
+        );
+    }
+
+    #[test]
+    fn next_session_run_separates_notify_and_quiet() {
+        let scratch = Scratch::new();
+        let mem = memory(&scratch, &NOTES);
+        let now = at("2026-10-31T03:00");
+        assert_eq!(
+            mem.next_session_run(&SessionNudgeInput {
+                now,
+                notify: true,
+                note_tool: "memory_note",
+            })
+            .expect("read"),
+            None,
+            "no MIND.md yet yields None"
+        );
+        let job = mem
+            .dream_job(Trigger::Nightly, None, now)
+            .expect("job")
+            .expect("due");
+        let text = "<mind>\n## Durable\n## Active\n## Hunches\n## Nudges\n\
+            - ask | next session | - | Ask about the move | Moved to Delhi (#3) | notify\n\
+            - prep | next session | - | Check omelette ingredients | Bought eggs (#4) | quiet\n\
+            - timed | 2026-10-31T08:00 | - | Buy milk | Out of milk (#4) | notify\n\
+            </mind>\n";
+        mem.apply_dream(&job.id, reply(text), now).expect("applied");
+
+        let read_only = Memory::open_read_only(&scratch.path).expect("open read-only");
+        let notify_run = read_only
+            .next_session_run(&SessionNudgeInput {
+                now,
+                notify: true,
+                note_tool: "memory_note",
+            })
+            .expect("read")
+            .expect("notify session nudge");
+        assert!(notify_run.notify, "notify handoff is marked notify=true");
+        assert_eq!(
+            notify_run.ids,
+            vec!["ask".to_owned()],
+            "only notify next-session ids are returned"
+        );
+        assert!(
+            notify_run
+                .message
+                .starts_with("For this session: 1 item from memory.")
+                && !notify_run.message.contains("A timed item is due")
+                && notify_run.message.contains(crate::heartbeat::CAUTION)
+                && notify_run
+                    .message
+                    .contains("1. Ask about the move (tell the user)")
+                && notify_run
+                    .message
+                    .contains("#3 2026-10-30 [by Arcee] [updates #0] Moved to Delhi")
+                && notify_run.message.contains(
+                    "or what the user says, is worth remembering, note it with memory_note."
+                ),
+            "notify handoff includes session wording, caution, cited note and note_tool: {}",
+            notify_run.message
+        );
+
+        let quiet_run = read_only
+            .next_session_run(&SessionNudgeInput {
+                now,
+                notify: false,
+                note_tool: "memory_note",
+            })
+            .expect("read")
+            .expect("quiet session nudge");
+        assert!(!quiet_run.notify, "quiet handoff is marked notify=false");
+        assert_eq!(
+            quiet_run.ids,
+            vec!["prep".to_owned()],
+            "only quiet next-session ids are returned"
+        );
+        assert!(
+            quiet_run
+                .message
+                .starts_with("Quiet prep for this session: 1 item from memory.")
+                && !quiet_run.message.contains("A timed item is due")
+                && quiet_run.message.contains(crate::heartbeat::CAUTION)
+                && quiet_run.message.contains(
+                    "1. Check omelette ingredients (prepare quietly; do not message the user)"
+                )
+                && quiet_run
+                    .message
+                    .contains("#4 2026-10-30 [by Arcee] Bought eggs and spinach")
+                && !quiet_run.message.contains("what the user says")
+                && quiet_run
+                    .message
+                    .trim_end()
+                    .ends_with("note it with memory_note."),
+            "quiet handoff includes quiet wording, caution, cited note and note_tool: {}",
+            quiet_run.message
+        );
+    }
+
+    #[test]
+    fn next_session_run_is_idempotent_until_recorded_fired() {
+        let scratch = Scratch::new();
+        let mem = memory(&scratch, &NOTES);
+        let now = at("2026-10-31T03:00");
+        let job = mem
+            .dream_job(Trigger::Nightly, None, now)
+            .expect("job")
+            .expect("due");
+        let text = "<mind>\n## Durable\n## Active\n## Hunches\n## Nudges\n\
+            - ask | next session | - | Ask about the move | Moved to Delhi (#3) | notify\n\
+            - prep | next session | - | Check omelette ingredients | Bought eggs (#4) | quiet\n\
+            </mind>\n";
+        mem.apply_dream(&job.id, reply(text), now).expect("applied");
+
+        let notify_input = SessionNudgeInput {
+            now,
+            notify: true,
+            note_tool: "memory_note",
+        };
+        let quiet_input = SessionNudgeInput {
+            now,
+            notify: false,
+            note_tool: "memory_note",
+        };
+        let first_notify = mem
+            .next_session_run(&notify_input)
+            .expect("read")
+            .expect("notify item");
+        assert_eq!(
+            mem.next_session_run(&notify_input)
+                .expect("read")
+                .expect("still live before record_fired"),
+            first_notify,
+            "until record_fired is called, the same handoff is returned"
+        );
+
+        for id in &first_notify.ids {
+            mem.record_fired(id, None, at("2026-10-31T09:00"))
+                .expect("recorded");
+        }
+        assert_eq!(
+            mem.next_session_run(&notify_input).expect("read"),
+            None,
+            "firing notify items clears only notify handoffs"
+        );
+        let quiet_run = mem
+            .next_session_run(&quiet_input)
+            .expect("read")
+            .expect("quiet item remains live");
+        for id in &quiet_run.ids {
+            mem.record_fired(id, None, at("2026-10-31T09:01"))
+                .expect("recorded");
+        }
+        assert_eq!(
+            mem.next_session_run(&quiet_input).expect("read"),
+            None,
+            "once all items are recorded, next_session_run returns None"
+        );
+    }
+
+    #[test]
+    fn next_session_run_caps_at_brief_max_and_skips_stale_and_unreadable_mind() {
+        let scratch = Scratch::new();
+        let mem = memory(&scratch, &NOTES);
+        let now = at("2026-10-31T12:00");
+        let mut lines = vec![
+            "# MIND\n\n## Durable\n## Active\n## Hunches\n## Nudges".to_owned(),
+            "- expired | next session | 2026-10-31T10:00 | Old item | Stale (#0) | notify"
+                .to_owned(),
+        ];
+        for i in 0..crate::heartbeat::BRIEF_MAX + 2 {
+            lines.push(format!(
+                "- s{i} | next session | - | Session item {i} | Context (#0) | notify"
+            ));
+        }
+        std::fs::write(scratch.path.join(crate::mind::FILE), lines.join("\n")).expect("write");
+
+        let input = SessionNudgeInput {
+            now,
+            notify: true,
+            note_tool: "memory_note",
+        };
+        let first = mem
+            .next_session_run(&input)
+            .expect("read")
+            .expect("first batch");
+        assert_eq!(
+            first.ids.len(),
+            crate::heartbeat::BRIEF_MAX,
+            "first handoff is capped at BRIEF_MAX"
+        );
+        assert!(
+            !first.ids.contains(&"expired".to_owned()),
+            "stale until item is excluded"
+        );
+        assert!(
+            first.message.contains("2 more wait for a later session."),
+            "cap notice counts waiting items: {}",
+            first.message
+        );
+        assert!(
+            first.message.starts_with(&format!(
+                "For this session: {} items from memory.",
+                crate::heartbeat::BRIEF_MAX
+            )),
+            "plural header for multiple items: {}",
+            first.message
+        );
+
+        for id in &first.ids {
+            mem.record_fired(id, None, now).expect("recorded");
+        }
+        let second = mem
+            .next_session_run(&input)
+            .expect("read")
+            .expect("remaining batch");
+        assert_eq!(
+            second.ids,
+            vec![
+                format!("s{}", crate::heartbeat::BRIEF_MAX),
+                format!("s{}", crate::heartbeat::BRIEF_MAX + 1),
+            ],
+            "remaining items follow after the first batch fires"
+        );
+        assert!(
+            second
+                .message
+                .starts_with("For this session: 2 items from memory.")
+                && !second.message.contains("more wait"),
+            "second batch uses plural wording with no remaining wait line: {}",
+            second.message
+        );
+
+        std::fs::write(scratch.path.join(crate::mind::FILE), "not a mind").expect("write");
+        assert_eq!(
+            mem.next_session_run(&input).expect("read"),
+            None,
+            "an unparseable MIND.md leaves next_session_run as None"
         );
     }
 
@@ -1784,6 +2116,327 @@ mod tests {
                 Err(MemoryError::Invalid { .. })
             ),
             "ids have no spaces"
+        );
+    }
+
+    #[test]
+    fn dream_nudge_suppresses_duplicate_note_reminder_at_same_minute() {
+        let scratch = Scratch::new();
+        let memory = memory(
+            &scratch,
+            &[
+                ("2026-11-26T10:00", "main", "LKN match info"),
+                (
+                    "2026-11-26T10:05",
+                    "main",
+                    "Book LKN ticket [at 2026-11-27T20:00]",
+                ),
+            ],
+        );
+        let dream_at = at("2026-11-27T04:00");
+        let job = memory
+            .dream_job(Trigger::Compact, None, dream_at)
+            .expect("job")
+            .expect("due");
+        let mind_reply = "<mind>\n## Durable\n## Active\n## Hunches\n## Nudges\n\
+            - lkn-ticket | 2026-11-27T20:00 | - | Book LKN ticket | Tickets open at 20:00 (#0, #1) | notify\n</mind>\n";
+        memory
+            .apply_dream(&job.id, reply(mind_reply), dream_at)
+            .expect("applied");
+        let timed_ids: Vec<String> = memory
+            .agenda(at("2026-11-27T19:00"))
+            .expect("agenda")
+            .timed
+            .into_iter()
+            .map(|item| item.id)
+            .collect();
+        assert_eq!(
+            timed_ids,
+            vec!["lkn-ticket".to_owned()],
+            "Dream nudge citing #1 at the same minute suppresses r1"
+        );
+        assert_eq!(
+            memory
+                .nudge_run(&run("r1", "2026-11-27T20:00", "2026-11-27T20:00"))
+                .expect("read"),
+            None,
+            "the covered note reminder does not run separately"
+        );
+        let due = at("2026-11-27T20:00");
+        memory
+            .record_fired("lkn-ticket", Some(due), at("2026-11-27T20:01"))
+            .expect("recorded");
+        let stamp = memory.agenda_stamp().expect("stamp");
+        memory
+            .record_fired("lkn-ticket", Some(due), at("2026-11-27T20:02"))
+            .expect("retry succeeds");
+        assert_eq!(
+            memory.agenda_stamp().expect("stamp"),
+            stamp,
+            "retrying record_fired does not alter the ledger"
+        );
+        let ledger = crate::fired::read(&scratch.path).expect("ledger");
+        assert!(
+            crate::fired::has_fired(&ledger, "r1", Some(due)),
+            "firing the covering Dream nudge also records r1"
+        );
+        memory
+            .note("main", "Booked LKN tickets", at("2026-11-27T20:05"))
+            .expect("saved");
+        let later = at("2026-11-28T04:00");
+        let next_job = memory
+            .dream_job(Trigger::Compact, None, later)
+            .expect("job")
+            .expect("due");
+        let cleared = "<mind>\n## Durable\n## Active\n- Booked LKN tickets (#2)\n## Hunches\n## Nudges\n</mind>\n";
+        memory
+            .apply_dream(&next_job.id, reply(cleared), later)
+            .expect("applied");
+        assert!(
+            memory.agenda(later).expect("agenda").timed.is_empty(),
+            "r1 does not resurrect once the Dream nudge is dropped"
+        );
+        assert_eq!(
+            memory
+                .nudge_run(&run("r1", "2026-11-27T20:00", "2026-11-28T04:00"))
+                .expect("read"),
+            None,
+            "r1 stays fired after the Dream nudge is gone"
+        );
+    }
+
+    #[test]
+    fn duplicate_reminder_covers_correction_chain_stale_until_and_different_minute() {
+        // Correction chain: #0 sets [at T], #1 updates #0 without [at],
+        // Dream nudge at T citing #1 suppresses r0.
+        let scratch = Scratch::new();
+        let mem = memory(
+            &scratch,
+            &[
+                ("2026-11-26T10:00", "main", "Dentist [at 2026-11-27T20:00]"),
+                (
+                    "2026-11-26T11:00",
+                    "main",
+                    "[updates #0] Bring insurance card",
+                ),
+            ],
+        );
+        let dream_at = at("2026-11-27T04:00");
+        let job = mem
+            .dream_job(Trigger::Compact, None, dream_at)
+            .expect("job")
+            .expect("due");
+        let via_update = "<mind>\n## Durable\n## Active\n## Hunches\n## Nudges\n\
+            - dentist-prep | 2026-11-27T20:00 | 20:30 | Dentist with card | Updated note (#1) | notify\n</mind>\n";
+        mem.apply_dream(&job.id, reply(via_update), dream_at)
+            .expect("applied");
+        let timed_ids: Vec<String> = mem
+            .agenda(at("2026-11-27T19:00"))
+            .expect("agenda")
+            .timed
+            .into_iter()
+            .map(|item| item.id)
+            .collect();
+        assert_eq!(
+            timed_ids,
+            vec!["dentist-prep".to_owned()],
+            "citing a correction of #0 suppresses r0 at the same minute"
+        );
+
+        // Stale covering Dream nudge: until 20:30 passes unfired, so r0
+        // becomes live again at 20:35.
+        let after_until: Vec<String> = mem
+            .agenda(at("2026-11-27T20:35"))
+            .expect("agenda")
+            .timed
+            .into_iter()
+            .map(|item| item.id)
+            .collect();
+        assert_eq!(
+            after_until,
+            vec!["r0".to_owned()],
+            "once an unfired covering Dream nudge goes stale, r0 is live again"
+        );
+
+        // Different minute does NOT suppress: quiet prep at 18:00 citing #1
+        // coexists with r0 at 20:00.
+        let different_minute = "<mind>\n## Durable\n## Active\n## Hunches\n## Nudges\n\
+            - dentist-prep | 2026-11-27T18:00 | - | Check clinic address | Updated note (#1) | quiet\n</mind>\n";
+        std::fs::write(scratch.path.join(crate::mind::FILE), different_minute).expect("write");
+        let both_ids: Vec<String> = mem
+            .agenda(at("2026-11-27T17:00"))
+            .expect("agenda")
+            .timed
+            .into_iter()
+            .map(|item| item.id)
+            .collect();
+        assert_eq!(
+            both_ids,
+            vec!["dentist-prep".to_owned(), "r0".to_owned()],
+            "a Dream nudge at a different minute does not suppress r0"
+        );
+    }
+
+    #[test]
+    fn duplicate_reminder_handles_legacy_ledger_and_fired_note_reminder() {
+        let scratch = Scratch::new();
+        let mem = memory(
+            &scratch,
+            &[
+                ("2026-11-26T10:00", "main", "Dentist [at 2026-11-27T20:00]"),
+                (
+                    "2026-11-26T11:00",
+                    "main",
+                    "[updates #0] Bring insurance card",
+                ),
+            ],
+        );
+        // Legacy ledger: only the Dream nudge recorded in fired.log while it
+        // is in MIND.md still treats r0 as fired.
+        let legacy_mind = "<mind>\n## Durable\n## Active\n- Dentist appointment (#1)\n## Hunches\n## Nudges\n\
+            - dentist-prep | 2026-11-27T20:00 | - | Dentist with card | Updated note (#1) | notify\n</mind>\n";
+        std::fs::write(scratch.path.join(crate::mind::FILE), legacy_mind).expect("write");
+        std::fs::write(
+            scratch.path.join(crate::fired::FILE),
+            "dentist-prep 2026-11-27T20:01 2026-11-27T20:00\n",
+        )
+        .expect("write legacy ledger");
+        assert!(
+            mem.agenda(at("2026-11-27T20:02"))
+                .expect("agenda")
+                .timed
+                .is_empty(),
+            "legacy fired entry on the Dream nudge also covers r0"
+        );
+
+        // Fired r0 prevents Dream nudge at the same minute both in
+        // Agenda::read (direct MIND.md) and in apply_dream (mind::check).
+        std::fs::write(
+            scratch.path.join(crate::fired::FILE),
+            "r0 2026-11-27T20:01 2026-11-27T20:00\n",
+        )
+        .expect("write r0 ledger");
+        assert!(
+            mem.agenda(at("2026-11-27T20:02"))
+                .expect("agenda")
+                .timed
+                .is_empty(),
+            "a fired r0 suppresses an unfired same-minute Dream nudge in MIND.md"
+        );
+        assert_eq!(
+            mem.nudge_run(&run("dentist-prep", "2026-11-27T20:00", "2026-11-27T20:02"))
+                .expect("read"),
+            None,
+            "and nudge_run refuses to run the covered Dream nudge"
+        );
+        mem.note("main", "After dentist", at("2026-11-27T21:00"))
+            .expect("saved");
+        let job = mem
+            .dream_job(Trigger::Compact, None, at("2026-11-28T04:00"))
+            .expect("job")
+            .expect("due");
+        let report = mem
+            .apply_dream(&job.id, reply(legacy_mind), at("2026-11-28T04:00"))
+            .expect("applied");
+        assert!(
+            report
+                .dropped
+                .iter()
+                .any(|item| item.line.starts_with("dentist-prep |") && item.why.contains("r0")),
+            "apply_dream drops a Dream nudge whose cited reminder r0 already fired: {report:?}"
+        );
+    }
+
+    #[test]
+    fn quiet_dream_nudge_does_not_suppress_note_reminder_at_same_minute() {
+        let scratch = Scratch::new();
+        let mem = memory(
+            &scratch,
+            &[(
+                "2026-11-26T10:05",
+                "main",
+                "Book LKN ticket [at 2026-11-27T20:00]",
+            )],
+        );
+        let dream_at = at("2026-11-27T04:00");
+        let job = mem
+            .dream_job(Trigger::Compact, None, dream_at)
+            .expect("job")
+            .expect("due");
+        let quiet_mind = "<mind>\n## Durable\n## Active\n## Hunches\n## Nudges\n\
+            - lkn-prep | 2026-11-27T20:00 | - | Check ticket portal | Ticket note (#0) | quiet\n</mind>\n";
+        mem.apply_dream(&job.id, reply(quiet_mind), dream_at)
+            .expect("applied");
+        let timed_ids: Vec<String> = mem
+            .agenda(at("2026-11-27T19:00"))
+            .expect("agenda")
+            .timed
+            .into_iter()
+            .map(|item| item.id)
+            .collect();
+        assert_eq!(
+            timed_ids,
+            vec!["lkn-prep".to_owned(), "r0".to_owned()],
+            "a quiet Dream nudge never suppresses a user-facing note reminder"
+        );
+        mem.record_fired(
+            "lkn-prep",
+            Some(at("2026-11-27T20:00")),
+            at("2026-11-27T20:01"),
+        )
+        .expect("recorded");
+        let remaining_ids: Vec<String> = mem
+            .agenda(at("2026-11-27T20:02"))
+            .expect("agenda")
+            .timed
+            .into_iter()
+            .map(|item| item.id)
+            .collect();
+        assert_eq!(
+            remaining_ids,
+            vec!["r0".to_owned()],
+            "firing the quiet Dream nudge leaves r0 live"
+        );
+        assert!(
+            mem.nudge_run(&run("r0", "2026-11-27T20:00", "2026-11-27T20:02"))
+                .expect("read")
+                .is_some_and(|item| item.notify),
+            "r0 still runs as notify after the quiet nudge fired"
+        );
+    }
+
+    #[test]
+    fn covering_dream_nudge_shows_later_correction_inline() {
+        let scratch = Scratch::new();
+        let mem = memory(
+            &scratch,
+            &[("2026-11-26T10:00", "main", "Dentist [at 2026-11-27T20:00]")],
+        );
+        let dream_at = at("2026-11-27T04:00");
+        let job = mem
+            .dream_job(Trigger::Compact, None, dream_at)
+            .expect("job")
+            .expect("due");
+        let mind_reply = "<mind>\n## Durable\n## Active\n## Hunches\n## Nudges\n\
+            - dentist | 2026-11-27T20:00 | - | Remind about dentist | Appointment (#0) | notify\n</mind>\n";
+        mem.apply_dream(&job.id, reply(mind_reply), dream_at)
+            .expect("applied");
+        mem.note(
+            "main",
+            "[updates #0] Dentist cancelled",
+            at("2026-11-27T12:00"),
+        )
+        .expect("saved");
+        let message = mem
+            .nudge_run(&run("dentist", "2026-11-27T20:00", "2026-11-27T20:00"))
+            .expect("read")
+            .expect("dentist nudge is live")
+            .message;
+        assert!(
+            message.contains(
+                "A later note corrects this one; check it before you act:\n#1 2026-11-27 [by main] [updates #0] Dentist cancelled"
+            ),
+            "a covering Dream nudge surfaces later corrections to its cited note: {message}"
         );
     }
 

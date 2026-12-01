@@ -797,6 +797,7 @@ fn prompt(
          never summary ranges such as #0-15. Lines without valid citations are deleted.\n\
          - A note marked [superseded by #n] is out of date; rely on #n.\n\
          - Do not repeat a nudge listed under fired unless you give it a new, later time.\n\
+         - Notes with [at YYYY-MM-DDTHH:MM] already fire as reminders on their own; do not add a timed nudge for the same time unless you are replacing or expanding that reminder (and cite that note when you do).\n\
          - A quiet night is a good result: carry MIND.md over unchanged, or with fewer \
          lines. Never invent nudges to seem useful.\n\
          {profile_rule}\
@@ -950,6 +951,7 @@ mod tests {
     use jiff::civil::DateTime;
 
     use super::Outcome;
+    use super::Prepared;
     use super::Trigger;
     use crate::day::Day;
     use crate::dream;
@@ -1329,5 +1331,23 @@ mod tests {
             "a second dream leaves at once"
         );
         assert!(model.prompts.is_empty(), "without calling the model");
+    }
+
+    #[test]
+    fn prompt_tells_dream_not_to_duplicate_note_reminders() {
+        let scratch = Scratch::new();
+        let notebook = notebook(&scratch, &NOTES);
+        let Prepared::Job(job) =
+            dream::job(&notebook, Trigger::Nightly, None, now()).expect("job is due")
+        else {
+            panic!("expected a dream job");
+        };
+        assert!(
+            job.prompt.contains(
+                "Notes with [at YYYY-MM-DDTHH:MM] already fire as reminders on their own"
+            ),
+            "dream prompt includes the duplicate-reminder rule: {}",
+            job.prompt
+        );
     }
 }

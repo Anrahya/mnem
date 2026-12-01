@@ -1129,9 +1129,13 @@ fn fired_command(context: &Context, notebook: &Notebook, args: &[&str]) -> Outco
         }
         handed.push(((*id).to_owned(), due));
     }
-    fired::record(&held, notebook.dir(), &handed, context.now, |entry| {
-        agenda.still_needed(entry, context.now)
-    })?;
+    fired::record(
+        &held,
+        notebook.dir(),
+        &agenda.expand_handed(&handed),
+        context.now,
+        |entry| agenda.still_needed(entry, context.now),
+    )?;
     let mut out = vec![format!(
         "Recorded {} as fired at {}.",
         count(
@@ -1218,7 +1222,7 @@ fn brief(context: &Context, notebook: &Notebook, args: &[&str]) -> Outcome {
     fired::record(
         &held,
         notebook.dir(),
-        &heartbeat::handed(&handed),
+        &agenda.expand_handed(&heartbeat::handed(&handed)),
         now,
         |entry| agenda.still_needed(entry, now),
     )?;
@@ -1251,7 +1255,7 @@ fn session(context: &Context, notebook: &Notebook, args: &[&str]) -> Outcome {
             fired::record(
                 &held,
                 notebook.dir(),
-                &heartbeat::handed(&handed),
+                &agenda.expand_handed(&heartbeat::handed(&handed)),
                 context.now,
                 |entry| agenda.still_needed(entry, context.now),
             )?;

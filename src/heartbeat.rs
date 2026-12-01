@@ -52,6 +52,18 @@ pub struct NudgeInput<'a> {
     pub note_tool: &'a str,
 }
 
+/// What [`crate::memory::Memory::next_session_run`] needs from the harness.
+#[derive(Clone, Copy, Debug)]
+pub struct SessionNudgeInput<'a> {
+    /// The current time, in the notebook's zone.
+    pub now: DateTime,
+    /// Whether to select notify (`true`, shown to the user) or quiet
+    /// (`false`, prepared without messaging the user) items.
+    pub notify: bool,
+    /// The harness's name for the tool that writes a note.
+    pub note_tool: &'a str,
+}
+
 /// What the heartbeat can hand the agent.
 #[derive(Clone, Debug, Default)]
 pub struct Agenda {
@@ -65,9 +77,17 @@ pub struct Agenda {
     pub ledger: Vec<Fired>,
     /// For a reminder whose note corrects earlier ones, the ids of their
     /// reminders: if one fired for the same time, this one has too.
+    /// Also links Dream nudges and the note reminders they cover at the same
+    /// minute in both directions.
     aliases: HashMap<String, Vec<String>>,
     /// For each reminder, the id of the note that sets it.
     reminder_notes: HashMap<String, u64>,
+    /// For each reminder `r<id>`, the indices in `items` of MIND.md nudges
+    /// that cover it at the same minute.
+    suppressed_by: HashMap<String, Vec<usize>>,
+    /// For each timed MIND.md nudge `(id, due)`, the ids of note reminders it
+    /// covers at that minute, so firing the nudge records them too.
+    covers: HashMap<(String, DateTime), Vec<String>>,
     index: TagIndex,
 }
 
@@ -96,6 +116,7 @@ impl Agenda {
             )),
             Err(error) => return Err(error),
         }
+        let mind_count = agenda.items.len();
         let mut reminders = Vec::new();
         for (id, reminder) in agenda.index.reminders() {
             // A correction that sets its own reminder replaces this one; a
@@ -139,6 +160,7 @@ impl Agenda {
             }
             agenda.items.push(item);
         }
+        agenda.link_dream_reminders(mind_count);
         Ok(agenda)
     }
 
@@ -275,14 +297,19 @@ impl Agenda {
         };
         let mut out = vec![opening, CAUTION.to_owned(), String::new()];
         out.extend(self.describe(notebook, &[item])?);
-        let newest = self
-            .reminder_notes
-            .get(&item.id)
-            .and_then(|note| self.index.superseded_by(*note));
-        if let Some(newest) = newest {
+        let len = notebook.len()?;
+        let corrections = self.correction_notes(len, item);
+        if !corrections.is_empty() {
             out.push(String::new());
-            out.push("A later note corrects this one; check it before you act:".to_owned());
-            out.push(self.index.shown(&notebook.note(newest)?));
+            let heading = if corrections.len() == 1 {
+                "A later note corrects this one; check it before you act:"
+            } else {
+                "Later notes correct this one; check them before you act:"
+            };
+            out.push(heading.to_owned());
+            for newest in corrections {
+                out.push(self.index.shown(&notebook.note(newest)?));
+            }
         }
         out.push(String::new());
         out.push(format!(
@@ -291,8 +318,122 @@ impl Agenda {
         Ok(out.join("\n"))
     }
 
-    /// Whether `item` has neither fired nor gone stale.
-    fn live(&self, item: &Nudge, now: DateTime) -> bool {
+    fn correction_notes(&self, notebook_len: u64, item: &Nudge) -> Vec<u64> {
+        let mut shown_cited = Vec::new();
+        let mut candidates = Vec::new();
+        if let Some(&note_id) = self.reminder_notes.get(&item.id) {
+            candidates.push(note_id);
+        }
+        if let When::At(at) = item.when {
+            for reminder_id in self.covered_reminders(&item.id, at) {
+                if let Some(&note_id) = self.reminder_notes.get(reminder_id) {
+                    push_unique(&mut candidates, note_id);
+                }
+            }
+        }
+        for id in mind::cites(&item.why) {
+            if id < notebook_len {
+                if shown_cited.len() < CITED_MAX && !shown_cited.contains(&id) {
+                    shown_cited.push(id);
+                }
+                push_unique(&mut candidates, id);
+            }
+        }
+        let mut corrections = Vec::new();
+        for note_id in candidates {
+            if let Some(newest) = self.index.superseded_by(note_id)
+                && newest < notebook_len
+                && !shown_cited.contains(&newest)
+            {
+                push_unique(&mut corrections, newest);
+            }
+        }
+        corrections
+    }
+
+    /// Live `next session` items matching `notify`, capped at [`BRIEF_MAX`],
+    /// and how many extra items wait beyond the cap.
+    pub(crate) fn session_items(&self, now: DateTime, notify: bool) -> (Vec<&Nudge>, usize) {
+        let mut items = Vec::new();
+        for item in self.for_session(now) {
+            if item.notify == notify {
+                items.push(item);
+            }
+        }
+        let rest = items.len().saturating_sub(BRIEF_MAX);
+        items.truncate(BRIEF_MAX);
+        (items, rest)
+    }
+
+    /// The message a handoff of `next session` `items` sends, or `None` when
+    /// `items` is empty.
+    pub(crate) fn session_run_message(
+        &self,
+        notebook: &Notebook,
+        items: &[&Nudge],
+        rest: usize,
+        input: &SessionNudgeInput<'_>,
+    ) -> Result<Option<String>, NotebookError> {
+        let count = items.len();
+        if count == 0 {
+            return Ok(None);
+        }
+        let (opening, closing, more_line) = if input.notify {
+            let opening = if count == 1 {
+                "For this session: 1 item from memory. Bring it up when it fits; your reply is shown to the user.".to_owned()
+            } else {
+                format!(
+                    "For this session: {count} items from memory. Bring them up when they fit; your reply is shown to the user."
+                )
+            };
+            let closing = if count == 1 {
+                format!(
+                    "It comes only this once. If what you do about it, or what the user says, is worth remembering, note it with {}.",
+                    input.note_tool
+                )
+            } else {
+                format!(
+                    "They come only this once. If what you do about them, or what the user says, is worth remembering, note it with {}.",
+                    input.note_tool
+                )
+            };
+            let more_line = (rest > 0).then(|| format!("{rest} more wait for a later session."));
+            (opening, closing, more_line)
+        } else {
+            let opening = if count == 1 {
+                "Quiet prep for this session: 1 item from memory. Prepare it without messaging the user; your reply is not shown to them.".to_owned()
+            } else {
+                format!(
+                    "Quiet prep for this session: {count} items from memory. Prepare them without messaging the user; your reply is not shown to them."
+                )
+            };
+            let closing = if count == 1 {
+                format!(
+                    "It comes only this once. If what you do about it is worth remembering, note it with {}.",
+                    input.note_tool
+                )
+            } else {
+                format!(
+                    "They come only this once. If what you do about them is worth remembering, note it with {}.",
+                    input.note_tool
+                )
+            };
+            let more_line = (rest > 0).then(|| format!("{rest} more wait."));
+            (opening, closing, more_line)
+        };
+        let mut out = vec![opening, CAUTION.to_owned(), String::new()];
+        out.extend(self.describe(notebook, items)?);
+        if let Some(more) = more_line {
+            out.push(more);
+        }
+        out.push(String::new());
+        out.push(closing);
+        Ok(Some(out.join("\n")))
+    }
+
+    /// Whether `item` has neither gone stale nor fired (under its own id or
+    /// any alias).
+    fn active(&self, item: &Nudge, now: DateTime) -> bool {
         let due = when_key(item);
         if is_stale(item, now) || fired::has_fired(&self.ledger, &item.id, due) {
             return false;
@@ -303,6 +444,95 @@ impl Agenda {
             }
         }
         true
+    }
+
+    /// Whether `item` is live at `now`: active and not suppressed by a live
+    /// MIND.md nudge covering the same note at the same minute.
+    fn live(&self, item: &Nudge, now: DateTime) -> bool {
+        if !self.active(item, now) {
+            return false;
+        }
+        for &cover in self.suppressed_by.get(&item.id).into_iter().flatten() {
+            if self
+                .items
+                .get(cover)
+                .is_some_and(|nudge| self.active(nudge, now))
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Note reminder ids covered by the timed MIND.md nudge `id` at `due`.
+    pub(crate) fn covered_reminders(&self, id: &str, due: DateTime) -> &[String] {
+        self.covers
+            .get(&(id.to_owned(), due))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// Expands `handed` with any note reminder ids covered by a timed MIND.md
+    /// nudge at the same minute, deduplicated in order.
+    pub(crate) fn expand_handed(
+        &self,
+        handed: &[(String, Option<DateTime>)],
+    ) -> Vec<(String, Option<DateTime>)> {
+        let mut expanded = Vec::new();
+        for (id, due) in handed {
+            push_unique(&mut expanded, (id.clone(), *due));
+            if let Some(due_at) = *due {
+                for reminder_id in self.covered_reminders(id, due_at) {
+                    push_unique(&mut expanded, (reminder_id.clone(), Some(due_at)));
+                }
+            }
+        }
+        expanded
+    }
+
+    fn link_dream_reminders(&mut self, mind_count: usize) {
+        let mut links = Vec::new();
+        for reminder in self.items.iter().skip(mind_count) {
+            let When::At(at) = reminder.when else {
+                continue;
+            };
+            let Some(&note_id) = self.reminder_notes.get(&reminder.id) else {
+                continue;
+            };
+            let chain = self.index.correction_chain(note_id);
+            let older = self.aliases.get(&reminder.id).cloned().unwrap_or_default();
+            for (mind_index, nudge) in self.items.iter().take(mind_count).enumerate() {
+                // Only a user-facing Dream nudge covers a user-facing note
+                // reminder; a quiet prep nudge must not swallow it.
+                if nudge.notify
+                    && nudge.when == When::At(at)
+                    && mind::cites(&nudge.why).iter().any(|id| chain.contains(id))
+                {
+                    links.push((
+                        mind_index,
+                        nudge.id.clone(),
+                        reminder.id.clone(),
+                        at,
+                        older.clone(),
+                    ));
+                }
+            }
+        }
+        for (mind_index, nudge_id, reminder_id, at, older) in links {
+            let nudge_aliases = self.aliases.entry(nudge_id.clone()).or_default();
+            push_unique(nudge_aliases, reminder_id.clone());
+            for old in older {
+                push_unique(nudge_aliases, old);
+            }
+            push_unique(
+                self.aliases.entry(reminder_id.clone()).or_default(),
+                nudge_id.clone(),
+            );
+            push_unique(
+                self.suppressed_by.entry(reminder_id.clone()).or_default(),
+                mind_index,
+            );
+            push_unique(self.covers.entry((nudge_id, at)).or_default(), reminder_id);
+        }
     }
 
     /// Whether a ledger entry still stops an item from firing: some item
@@ -376,6 +606,12 @@ fn when_key(item: &Nudge) -> Option<DateTime> {
     match item.when {
         When::At(at) => Some(at),
         When::NextSession | When::Event(_) => None,
+    }
+}
+
+fn push_unique<T: PartialEq>(list: &mut Vec<T>, item: T) {
+    if !list.contains(&item) {
+        list.push(item);
     }
 }
 
